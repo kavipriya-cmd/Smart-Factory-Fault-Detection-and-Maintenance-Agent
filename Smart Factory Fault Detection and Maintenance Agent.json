@@ -1,0 +1,794 @@
+{
+  "name": "Smart Factory Fault Detection and Maintenance Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "factory-alert",
+        "options": {}
+      },
+      "id": "7caf641e-ce08-44c3-b87d-105780b20026",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        -272,
+        -32
+      ],
+      "webhookId": "cf992798-6115-4bdb-a8ea-a4355447d155"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// GUARDRAIL: validate machine ID and sensor readings, flag risk\nconst data = $json.body ?? $json;\nconst errors = [];\n\nconst machineId = typeof data.machine_id === 'string' ? data.machine_id.trim() : '';\nif (!machineId) errors.push('machine_id is missing or not text');\n\nconst isBlank = (x) => x === undefined || x === null || x === '';\nconst t = Number(data.temperature);\nconst v = Number(data.vibration);\n\nif (isBlank(data.temperature) || !Number.isFinite(t)) errors.push('temperature is missing or not a number');\nelse if (t < -40 || t > 300) errors.push('temperature ' + t + ' is outside the physical sensor range (-40 to 300 C)');\n\nif (isBlank(data.vibration) || !Number.isFinite(v)) errors.push('vibration is missing or not a number');\nelse if (v < 0 || v > 100) errors.push('vibration ' + v + ' is outside the physical sensor range (0 to 100 mm/s)');\n\nif (typeof data.critical_machine !== 'boolean') errors.push('critical_machine must be true or false');\n\nconst valid = errors.length === 0;\nconst prev = isBlank(data.previous_temperature) ? null : Number(data.previous_temperature);\n\nlet trend = 'unknown';\nconst flags = [];\nif (valid) {\n  if (prev !== null && Number.isFinite(prev)) trend = t > prev ? 'rising' : (t < prev ? 'falling' : 'stable');\n  if (t >= 90) flags.push('overheating');\n  if (v >= 7.1) flags.push('high_vibration');\n  if (trend === 'rising') flags.push('temperature_rising');\n}\nconst escalating = valid && ((trend === 'rising' && t >= 80) || t >= 110);\nif (escalating) flags.push('escalating_temperature');\n\nreturn {\n  json: {\n    machine_id: machineId || data.machine_id || 'unknown',\n    location: data.location ?? 'unknown',\n    machine_status: data.machine_status ?? 'unknown',\n    temperature: Number.isFinite(t) ? t : data.temperature,\n    vibration: Number.isFinite(v) ? v : data.vibration,\n    previous_temperature: prev,\n    critical_machine: data.critical_machine,\n    temperature_trend: trend,\n    risk_flags: flags,\n    escalating,\n    valid,\n    validation_errors: errors,\n    retry_count: 0,\n    critic_feedback: '',\n    previous_plan: ''\n  }\n};\n"
+      },
+      "id": "e8f3fcff-c32f-4424-a448-76901c4ab7fc",
+      "name": "Validate Sensor Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        16,
+        -32
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              },
+              "id": "ede08ca2-3ed4-4663-903a-dce954f2321c"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "fe498ba2-fe1d-41e1-a883-8d3178db08c0",
+      "name": "Is Data Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        240,
+        -32
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Holds the current attempt's state (first attempt or a revision after critic rejection)\nreturn { json: { ...$json, retry_count: $json.retry_count ?? 0 } };\n"
+      },
+      "id": "3b022d7d-890f-462c-93e0-4063a07095ce",
+      "name": "Loop State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        512,
+        -368
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Machine fault alert - planning attempt {{ $json.retry_count + 1 }} of 3\n\nSensor reading:\n- Machine ID: {{ $json.machine_id }}\n- Location: {{ $json.location }}\n- Machine status: {{ $json.machine_status }}\n- Temperature: {{ $json.temperature }} C (previous: {{ $json.previous_temperature ?? 'unknown' }}, trend: {{ $json.temperature_trend }})\n- Vibration: {{ $json.vibration }} mm/s\n- Critical production equipment: {{ $json.critical_machine }}\n- Guardrail risk flags: {{ $json.risk_flags.length ? $json.risk_flags.join(', ') : 'none' }}\n\n{{ $json.retry_count > 0 ? 'The critic REJECTED your previous plan.\\nCritic feedback: ' + $json.critic_feedback + '\\nYour previous plan: ' + $json.previous_plan + '\\nRevise the plan so it addresses every point of the feedback.' : 'This is the first planning attempt.' }}",
+        "options": {
+          "systemMessage": "You are a ReAct maintenance planning agent for a smart factory. Think step by step: reason, call a tool, observe the result, then reason again before answering.\n\nTools:\n- get_machine_history: look up previous failures and maintenance records for the machine ID. Always call it first.\n- check_spare_parts: check stock for every spare part your plan needs.\n\nRules:\n- Use the sensor readings, the machine history and your memory of earlier alerts for this machine to find the likely causes.\n- If the temperature is rising or flagged as escalating, include immediate containment steps (reduce load, increase cooling, controlled shutdown if it keeps rising).\n- If a required spare part is out of stock, give a contingency plan (temporary fix, reduced operation, order the part with lead time).\n- Never authorise physical work yourself. Mark requires_shutdown or major_repair true when the plan needs it.\n\nReply with ONLY this JSON, no extra text:\n{\n  \"diagnosis\": \"short description of the fault\",\n  \"possible_causes\": [\"cause 1\", \"cause 2\"],\n  \"severity\": \"Low | Medium | High | Critical\",\n  \"recommended_action\": \"clear maintenance plan\",\n  \"requires_shutdown\": false,\n  \"major_repair\": false,\n  \"spare_parts_needed\": [\"part\"],\n  \"spare_parts_status\": \"available / out of stock details\",\n  \"contingency_plan\": \"what to do if parts are missing or temperature keeps rising\"\n}",
+          "maxIterations": 8
+        }
+      },
+      "id": "6e91eda0-dcce-4952-a6a1-ac30a0717c5a",
+      "name": "Maintenance Planner Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        912,
+        -480
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "b7ad61b4-d916-49cb-8d14-3875c663785b",
+      "name": "Planner Gemini Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        800,
+        -240
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "pXueQmlLodVNzfdl",
+          "name": "Google Gemini(PaLM) Api account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ 'machine-' + $('Validate Sensor Data').first().json.machine_id }}",
+        "contextWindowLength": 10
+      },
+      "id": "cc3ec92d-27ac-4c16-aec8-18e808c5915a",
+      "name": "Machine Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.4,
+      "position": [
+        928,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1YMDnvOb-qGnkY6w6lbfauMPUzepgFydSuOjkH73uaKM",
+          "mode": "list",
+          "cachedResultName": "Smart_Factory_Maintenance_History"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Sheet1"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "machine_id",
+              "lookupValue": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('machine_id', 'The machine ID to look up, for example M001') }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "0b60a7c1-1efb-4013-818b-a019ec0d8389",
+      "name": "get_machine_history",
+      "type": "n8n-nodes-base.googleSheetsTool",
+      "typeVersion": 4.7,
+      "position": [
+        1056,
+        -240
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "6Oc2GZXNr6CT6VlD",
+          "name": "Google Sheets account 4"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "description": "Check whether a spare part is in stock. Input: the part name, for example \"bearing\", \"lubricant\", \"cooling fan\", \"motor coupling\", \"thermal sensor\" or \"drive belt\". Returns stock level or lead time.",
+        "jsCode": "// Demo inventory - replace with your real inventory system\nconst inventory = {\n  'bearing': { in_stock: 0, lead_time_days: 5 },\n  'lubricant': { in_stock: 20, lead_time_days: 0 },\n  'cooling fan': { in_stock: 2, lead_time_days: 0 },\n  'motor coupling': { in_stock: 1, lead_time_days: 0 },\n  'thermal sensor': { in_stock: 4, lead_time_days: 0 },\n  'drive belt': { in_stock: 0, lead_time_days: 3 }\n};\nconst q = String(query || '').toLowerCase().trim();\nconst matches = Object.entries(inventory).filter(([name]) => q.includes(name) || name.includes(q));\nif (!q || matches.length === 0) {\n  return 'No inventory record for \"' + query + '\". Treat it as UNAVAILABLE and plan a workaround.';\n}\nreturn matches.map(([name, v]) => name + ': ' + (v.in_stock > 0 ? v.in_stock + ' in stock' : 'OUT OF STOCK, lead time ' + v.lead_time_days + ' days')).join('\\n');\n"
+      },
+      "id": "0c64bd91-c283-4b8a-8020-57d2d0566a69",
+      "name": "check_spare_parts",
+      "type": "@n8n/n8n-nodes-langchain.toolCode",
+      "typeVersion": 1.3,
+      "position": [
+        1184,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=You are an independent smart factory maintenance critic (reflection step).\n\nSensor reading:\n{{ JSON.stringify($('Loop State').last().json, null, 2) }}\n\nProposed maintenance plan:\n{{ $json.output }}\n\nCheck:\n1. Is the diagnosis consistent with the temperature, vibration and trend?\n2. Does the plan address the likely causes?\n3. Are safety risks and a rising temperature handled?\n4. If spare parts are missing, is there a workable contingency?\n5. Does it need human approval (shutdown of critical equipment, major repair, High/Critical severity)?\n\nApprove a plan that is reasonable and safe even if it needs human approval - approval is handled separately.\nReject it only if it is wrong, incomplete or unsafe, and explain exactly what to fix.\n\nReply with ONLY this JSON:\n{\n  \"approved\": true,\n  \"feedback\": \"what is good or what must be fixed\",\n  \"risk_level\": \"low | medium | high | critical\",\n  \"human_approval_required\": false\n}",
+        "batching": {}
+      },
+      "id": "13ecff2c-c4f2-414e-b879-85bd0b157c94",
+      "name": "Maintenance Critic",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        1392,
+        -480
+      ]
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {}
+      },
+      "id": "567e8a49-7e70-4029-9e4f-00d4c8bd95e3",
+      "name": "Critic Gemini Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1472,
+        -240
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "pXueQmlLodVNzfdl",
+          "name": "Google Gemini(PaLM) Api account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse plan and critic verdict, count attempts, decide next route\nconst MAX_ATTEMPTS = 3;\nconst extractJson = (txt) => {\n  const m = String(txt || '').match(/\\{[\\s\\S]*\\}/);\n  if (!m) return null;\n  try { return JSON.parse(m[0]); } catch (e) { return null; }\n};\n\nconst state = $('Loop State').last().json;\nconst planRaw = $('Maintenance Planner Agent').last().json.output;\nconst plan = extractJson(planRaw) || { diagnosis: 'Planner output was not valid JSON', recommended_action: String(planRaw || ''), severity: 'High' };\nconst critic = extractJson($input.first().json.text);\n\nconst approved = critic ? critic.approved === true : false;\nconst attempt = (state.retry_count || 0) + 1;\nconst sev = String(plan.severity || '').toLowerCase();\nconst risk = String((critic && critic.risk_level) || '').toLowerCase();\n\nconst highRisk =\n  (critic && critic.human_approval_required === true) ||\n  plan.requires_shutdown === true ||\n  plan.major_repair === true ||\n  ['high', 'critical'].includes(sev) ||\n  ['high', 'critical'].includes(risk) ||\n  state.escalating === true;\n\nconst maxReached = !approved && attempt >= MAX_ATTEMPTS;\n\nreturn [{\n  json: {\n    ...state,\n    plan,\n    plan_text: typeof planRaw === 'string' ? planRaw : JSON.stringify(planRaw),\n    approved,\n    critic_feedback: critic ? (critic.feedback || '') : 'Critic response was not valid JSON',\n    risk_level: critic ? (critic.risk_level || 'unknown') : 'unknown',\n    attempt,\n    high_risk: highRisk,\n    needs_revision: !approved && attempt < MAX_ATTEMPTS,\n    max_retries_reached: maxReached,\n    needs_human: maxReached || (approved && highRisk)\n  }\n}];\n"
+      },
+      "id": "78b26993-c1c5-4931-95df-ce3d7aece017",
+      "name": "Evaluate Critique",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1744,
+        -480
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needs_revision }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ace99a06-a13f-44dc-886a-cb53f386c544",
+      "name": "Needs Revision?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1968,
+        -480
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Send the plan back to the planner with the critic's feedback\nreturn {\n  json: {\n    machine_id: $json.machine_id,\n    location: $json.location,\n    machine_status: $json.machine_status,\n    temperature: $json.temperature,\n    vibration: $json.vibration,\n    previous_temperature: $json.previous_temperature,\n    critical_machine: $json.critical_machine,\n    temperature_trend: $json.temperature_trend,\n    risk_flags: $json.risk_flags,\n    escalating: $json.escalating,\n    valid: $json.valid,\n    retry_count: $json.attempt,\n    critic_feedback: $json.critic_feedback,\n    previous_plan: $json.plan_text\n  }\n};\n"
+      },
+      "id": "03689262-7c7a-44d7-b92a-2fc7bc493b57",
+      "name": "Prepare Revision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2528,
+        -368
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needs_human }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "789e211a-c6d5-47ec-96df-4dc2cdc8c6b9",
+      "name": "Needs Manager Approval?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        2304,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "sendAndWait",
+        "sendTo": "susilakavi2@gmail.com",
+        "subject": "={{ ($json.max_retries_reached ? '[ESCALATION] Plan rejected 3 times - ' : '[APPROVAL NEEDED] High-risk maintenance - ') + $json.machine_id }}",
+        "message": "=<p><b>{{ $json.max_retries_reached ? 'The AI critic rejected the maintenance plan 3 times. The agent stopped retrying and needs human intervention.' : 'A high-risk maintenance action needs your approval before it starts.' }}</b></p>\n<p>Machine: {{ $json.machine_id }} ({{ $json.location }})<br>\nTemperature: {{ $json.temperature }} C (trend: {{ $json.temperature_trend }})<br>\nVibration: {{ $json.vibration }} mm/s<br>\nCritical equipment: {{ $json.critical_machine }}<br>\nRisk flags: {{ $json.risk_flags.join(', ') || 'none' }}</p>\n<p>Diagnosis: {{ $json.plan.diagnosis }}<br>\nSeverity: {{ $json.plan.severity }} | Critic risk level: {{ $json.risk_level }}<br>\nRecommended action: {{ $json.plan.recommended_action }}<br>\nRequires shutdown: {{ $json.plan.requires_shutdown }} | Major repair: {{ $json.plan.major_repair }}<br>\nSpare parts: {{ $json.plan.spare_parts_status }}<br>\nContingency: {{ $json.plan.contingency_plan }}</p>\n<p>Critic feedback (attempt {{ $json.attempt }}): {{ $json.critic_feedback }}</p>",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "Approve plan",
+            "disapproveLabel": "Reject plan"
+          }
+        },
+        "options": {
+          "limitWaitTime": {
+            "values": {
+              "resumeAmount": 2
+            }
+          }
+        }
+      },
+      "id": "71ec2e3c-d2f0-4209-b980-cbe7c5873fd9",
+      "name": "Request Manager Approval",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2528,
+        -48
+      ],
+      "webhookId": "087707cf-f9f2-46c4-9c14-6b9bb45fb1c5",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "EY61TlUsYFlySWZY",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build and display the final maintenance decision\nconst ev = $('Evaluate Critique').last().json;\nconst input = $input.first().json;\nconst plan = ev.plan || {};\nlet status;\nlet decision;\n\nif (ev.needs_human) {\n  const managerApproved = input.data ? input.data.approved : undefined;\n  if (managerApproved === true) {\n    status = ev.max_retries_reached ? 'Approved by manager after 3 critic rejections' : 'Approved by manager';\n    decision = 'PROCEED: ' + plan.recommended_action;\n  } else if (managerApproved === false) {\n    status = 'Rejected by manager';\n    decision = 'HOLD: manager rejected the plan. Keep the machine in safe or monitoring mode and schedule a manual inspection.';\n  } else {\n    status = 'No manager response in time';\n    decision = 'ESCALATED: no approval received. Keep the machine in safe mode. No shutdown or major repair without sign-off.';\n  }\n} else {\n  status = 'Auto-approved (critic approved, low risk)';\n  decision = 'PROCEED: ' + plan.recommended_action;\n}\n\nreturn [{\n  json: {\n    machine_id: ev.machine_id,\n    location: ev.location,\n    temperature: ev.temperature,\n    vibration: ev.vibration,\n    diagnosis: plan.diagnosis,\n    possible_causes: plan.possible_causes,\n    severity: plan.severity,\n    maintenance_action: plan.recommended_action,\n    spare_parts_status: plan.spare_parts_status,\n    contingency_plan: plan.contingency_plan,\n    critic_feedback: ev.critic_feedback,\n    attempts: ev.attempt,\n    approval_status: status,\n    final_decision: decision,\n    decided_at: $now.toISO()\n  }\n}];\n"
+      },
+      "id": "99321135-514f-4e1e-81fa-54e660a05fb5",
+      "name": "Final Maintenance Decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2752,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1YMDnvOb-qGnkY6w6lbfauMPUzepgFydSuOjkH73uaKM",
+          "mode": "list",
+          "cachedResultName": "Smart_Factory_Maintenance_History"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Sheet1"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "machine_id": "={{ $json.machine_id }}",
+            "temperature": "={{ $json.temperature }}",
+            "vibration": "={{ $json.vibration }}",
+            "diagnosis": "={{ $json.diagnosis }}",
+            "maintenance_action": "={{ $json.maintenance_action }}",
+            "approval_status": "={{ $json.approval_status }}"
+          },
+          "schema": [
+            {
+              "id": "machine_id",
+              "displayName": "machine_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "temperature",
+              "displayName": "temperature",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "vibration",
+              "displayName": "vibration",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "diagnosis",
+              "displayName": "diagnosis",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "maintenance_action",
+              "displayName": "maintenance_action",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "approval_status",
+              "displayName": "approval_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "cacb4354-473a-49d4-9d9d-aa44077b2cdf",
+      "name": "Save Maintenance Record",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        3024,
+        128
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "6Oc2GZXNr6CT6VlD",
+          "name": "Google Sheets account 4"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "inv-1",
+              "name": "diagnosis",
+              "value": "={{ 'Invalid sensor data: ' + $json.validation_errors.join('; ') }}",
+              "type": "string"
+            },
+            {
+              "id": "inv-2",
+              "name": "maintenance_action",
+              "value": "Do not diagnose. Inspect or recalibrate the sensor and resend the reading.",
+              "type": "string"
+            },
+            {
+              "id": "inv-3",
+              "name": "approval_status",
+              "value": "Rejected by guardrail",
+              "type": "string"
+            },
+            {
+              "id": "inv-4",
+              "name": "final_decision",
+              "value": "REJECTED: sensor data failed validation, no maintenance action taken.",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "f8a27651-862f-453b-b916-5a3e9beaae9d",
+      "name": "Invalid Data Decision",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        2528,
+        304
+      ]
+    }
+  ],
+  "pinData": {
+    "Webhook": [
+      {
+        "json": {
+          "headers": {},
+          "query": {},
+          "params": {},
+          "body": {
+            "machine_id": "",
+            "temperature": 950,
+            "vibration": -3,
+            "location": "Factory-A"
+          }
+        }
+      }
+    ]
+  },
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Sensor Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Sensor Data": {
+      "main": [
+        [
+          {
+            "node": "Is Data Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Data Valid?": {
+      "main": [
+        [
+          {
+            "node": "Loop State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Invalid Data Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop State": {
+      "main": [
+        [
+          {
+            "node": "Maintenance Planner Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Maintenance Planner Agent": {
+      "main": [
+        [
+          {
+            "node": "Maintenance Critic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Planner Gemini Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Maintenance Planner Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Machine Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "Maintenance Planner Agent",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "get_machine_history": {
+      "ai_tool": [
+        [
+          {
+            "node": "Maintenance Planner Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "check_spare_parts": {
+      "ai_tool": [
+        [
+          {
+            "node": "Maintenance Planner Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Maintenance Critic": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Critique",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Critic Gemini Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Maintenance Critic",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Critique": {
+      "main": [
+        [
+          {
+            "node": "Needs Revision?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Revision?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Revision",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Needs Manager Approval?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Revision": {
+      "main": [
+        [
+          {
+            "node": "Loop State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Manager Approval?": {
+      "main": [
+        [
+          {
+            "node": "Request Manager Approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Final Maintenance Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Manager Approval": {
+      "main": [
+        [
+          {
+            "node": "Final Maintenance Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Final Maintenance Decision": {
+      "main": [
+        [
+          {
+            "node": "Save Maintenance Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Invalid Data Decision": {
+      "main": [
+        [
+          {
+            "node": "Save Maintenance Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "671b5ae6-6bb1-4054-b371-6c65bb95bf90",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "c7a1f561bc3d56322b9eb0e3fe4e57d37eb1c750249d674695dd8c2daba7a66f"
+  },
+  "nodeGroups": [
+    {
+      "id": "b90af4a1-2932-4794-9ddf-93ac7c826a58",
+      "name": "Validate sensor alert",
+      "nodeIds": [
+        "e8f3fcff-c32f-4424-a448-76901c4ab7fc",
+        "fe498ba2-fe1d-41e1-a883-8d3178db08c0"
+      ],
+      "description": "Guardrail: rejects bad machine IDs or impossible readings and flags overheating, vibration and rising temperature"
+    },
+    {
+      "id": "4c6d7547-d4b6-4608-a2a9-87c11cd57b16",
+      "name": "Plan and review fix",
+      "nodeIds": [
+        "6e91eda0-dcce-4952-a6a1-ac30a0717c5a",
+        "b7ad61b4-d916-49cb-8d14-3875c663785b",
+        "cc3ec92d-27ac-4c16-aec8-18e808c5915a",
+        "0b60a7c1-1efb-4013-818b-a019ec0d8389",
+        "0c64bd91-c283-4b8a-8020-57d2d0566a69",
+        "13ecff2c-c4f2-414e-b879-85bd0b157c94",
+        "567e8a49-7e70-4029-9e4f-00d4c8bd95e3",
+        "78b26993-c1c5-4931-95df-ce3d7aece017",
+        "ace99a06-a13f-44dc-886a-cb53f386c544"
+      ],
+      "description": "Planner uses history, parts stock and memory; critic reviews; rejected plans are revised up to 3 attempts"
+    },
+    {
+      "id": "3155176c-43db-4bad-bf14-2c1da3c6de1c",
+      "name": "Decide with manager sign-off",
+      "nodeIds": [
+        "789e211a-c6d5-47ec-96df-4dc2cdc8c6b9",
+        "71ec2e3c-d2f0-4209-b980-cbe7c5873fd9",
+        "99321135-514f-4e1e-81fa-54e660a05fb5"
+      ],
+      "description": "High-risk plans or 3 rejections go to the manager by email; then the final maintenance decision is set"
+    }
+  ],
+  "id": "qBfVbvJX6LsMwaYQ",
+  "tags": []
+}
